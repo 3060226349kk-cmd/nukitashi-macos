@@ -21,13 +21,20 @@ cleanup_verify() {
 }
 trap cleanup_verify EXIT
 
+PROJ_REAL="$(cd "$PROJ" && pwd -P)"
+
 snapshot_game_dir() {
-  local root="$1"
+  local root="${1%/}"
+  [[ -n "$root" ]] || root="/"
   [[ -d "$root" ]] || { echo "__ABSENT__"; return 0; }
-  find "$root" \( -type d -o -type l \) -print | LC_ALL=C sort
-  find "$root" -type f \( -name '*.pfs*' -o -path '*/movie/*.dat' -o -size +50M -o -size 50M \) \
+  local prune_alt="$root/$(basename "$PROJ")"
+  if [[ ! -d "$prune_alt" || "$(cd "$prune_alt" 2>/dev/null && pwd -P)" != "$PROJ_REAL" ]]; then
+    prune_alt="$PROJ"
+  fi
+  find "$root" -path "$PROJ" -prune -o -path "$prune_alt" -prune -o \( -type d -o -type l \) -print | LC_ALL=C sort
+  find "$root" -path "$PROJ" -prune -o -path "$prune_alt" -prune -o \( -type f \( -name '*.pfs*' -o -path '*/movie/*.dat' -o -size +50M -o -size 50M \) \) \
     -exec stat -f '%N %z %m' {} + | LC_ALL=C sort
-  find "$root" -type f ! -name '*.pfs*' ! -path '*/movie/*.dat' -size -50M \
+  find "$root" -path "$PROJ" -prune -o -path "$prune_alt" -prune -o \( -type f ! -name '*.pfs*' ! -path '*/movie/*.dat' -size -50M \) \
     -exec shasum -a 256 {} + | LC_ALL=C sort
 }
 

@@ -699,13 +699,14 @@ bool AsbRunner::ExecuteOneLine(LuaEngine& lua) {
         // Framework convention fn(e, attrs) — the same shape TagCallLua uses
         // for e:tag{"calllua"}: the attribute table is param 2. load_start
         // reads param.file, load_exec reads param["0"] for the valueless
-        // `suspend` marker. Attribute values may reference variables
-        // (file="$t.file"), so resolve them like EstimateTrue does.
+        // `suspend` marker. Attribute values AND `function` itself may
+        // reference variables (e.g. `[calllua function="$t.lua"]` in
+        // `system/ui.asb` `*return_ui` / `*autoskip_start`), so resolve both.
         std::vector<std::pair<std::string, std::string>> params;
         params.reserve(line.attrs.size());
         for (const auto &kv : line.attrs)
             params.emplace_back(kv.first, lua.ResolveValue(kv.second));
-        lua.CallEvent(attr("function"), params, false);
+        lua.CallEvent(lua.ResolveValue(attr("function")), params, false);
     }
     else if (line.command == "jump" || line.command == "call") {
         std::string replacement;
@@ -715,8 +716,10 @@ bool AsbRunner::ExecuteOneLine(LuaEngine& lua) {
         } else if (filtered == 2 && !replacement.empty() && replacement != line.command) {
             lua.DispatchTag(replacement, line.attrs, false);
         } else {
-            const std::string file = attr("file").empty() ? current_file_ : attr("file");
-            const bool ok = line.command == "call" ? Call(file, attr("label")) : Jump(file, attr("label"));
+            const std::string raw_file = attr("file");
+            const std::string file = raw_file.empty() ? current_file_ : lua.ResolveValue(raw_file);
+            const std::string label = lua.ResolveValue(attr("label"));
+            const bool ok = line.command == "call" ? Call(file, label) : Jump(file, label);
             if (!ok) Halt();
             return ok;
         }

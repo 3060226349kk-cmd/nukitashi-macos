@@ -8,8 +8,10 @@ OUT_DIR="$PROJ/stage/ffmpeg"
 STAMP="$PROJ/state/checkpoints/01_ffmpeg.done"
 mkdir -p "$PROJ/state/checkpoints" "$PROJ/stage"
 
-if [[ -f "$STAMP" && -f "$OUT_DIR/lib/libavcodec.a" && -f "$OUT_DIR/lib/libavformat.a" && -f "$OUT_DIR/lib/libswscale.a" && -f "$OUT_DIR/lib/libswresample.a" && -f "$OUT_DIR/lib/libavutil.a" ]]; then
-  echo "[Stage 1] Static FFmpeg already built and verified at $OUT_DIR (checkpoint hit)."
+if [[ -f "$STAMP" && -f "$OUT_DIR/lib/libavcodec.a" && -f "$OUT_DIR/lib/libavformat.a" && -f "$OUT_DIR/lib/libswscale.a" && -f "$OUT_DIR/lib/libswresample.a" && -f "$OUT_DIR/lib/libavutil.a" ]] \
+   && { nm -g "$OUT_DIR/lib/libavcodec.a" 2>/dev/null || true; } | grep -Eq ' [TSDC] _ff_h264_decoder$' \
+   && { nm -g "$OUT_DIR/lib/libavcodec.a" 2>/dev/null || true; } | grep -Eq ' T _ff_aom_uninit_film_grain_params$'; then
+  echo "[Stage 1] Static FFmpeg (with H.264) already built and verified at $OUT_DIR (checkpoint hit)."
   exit 0
 fi
 
@@ -60,7 +62,7 @@ mkdir -p "$OUT_DIR"
     --target-os=darwin \
     --cc="$CC_BIN" \
     --cxx="$CXX_BIN" \
-    --host-cc="$CC_BIN" \
+    --host-cc=/usr/bin/clang \
     --extra-cflags="-arch arm64 -mmacosx-version-min=14.0 -isysroot $SDK_PATH -O3" \
     --extra-ldflags="-arch arm64 -mmacosx-version-min=14.0 -isysroot $SDK_PATH" \
     --pkg-config=/usr/bin/false \
@@ -80,8 +82,8 @@ mkdir -p "$OUT_DIR"
     --enable-swscale \
     --enable-protocol=file \
     --enable-demuxer=asf,ogg,mov,avi,matroska \
-    --enable-decoder=wmv1,wmv2,wmv3,vc1,wmav1,wmav2,wmalossless,wmapro,theora,vorbis,opus,vp8,vp9,mpeg4,aac,mp3,pcm_s16le \
-    --enable-parser=vc1,vorbis,opus,vp8,vp9,mpeg4video,aac,mpegaudio
+    --enable-decoder=wmv1,wmv2,wmv3,vc1,wmav1,wmav2,wmalossless,wmapro,theora,vorbis,opus,vp8,vp9,mpeg4,h264,aac,mp3,pcm_s16le \
+    --enable-parser=vc1,vorbis,opus,vp8,vp9,mpeg4video,h264,hevc,aac,mpegaudio
   make -j"$JOBS"
   make install
 )
@@ -92,6 +94,12 @@ for lib in libavformat.a libavcodec.a libavutil.a libswresample.a libswscale.a; 
   [[ -f "$OUT_DIR/lib/$lib" ]] || { echo "ERROR: Missing $OUT_DIR/lib/$lib" >&2; exit 1; }
   lipo -info "$OUT_DIR/lib/$lib" | grep -q "arm64" || { echo "ERROR: $lib not arm64" >&2; exit 1; }
 done
+{ nm -g "$OUT_DIR/lib/libavcodec.a" 2>/dev/null || true; } | grep -Eq ' [TSDC] _ff_h264_decoder$' || {
+  echo "ERROR: libavcodec.a missing _ff_h264_decoder" >&2; exit 1;
+}
+{ nm -g "$OUT_DIR/lib/libavcodec.a" 2>/dev/null || true; } | grep -Eq ' T _ff_aom_uninit_film_grain_params$' || {
+  echo "ERROR: libavcodec.a missing defined _ff_aom_uninit_film_grain_params" >&2; exit 1;
+}
 
 date -u +"%Y-%m-%dT%H:%M:%SZ" > "$STAMP"
 echo "[Stage 1] Minimal static arm64 FFmpeg built successfully at $OUT_DIR."

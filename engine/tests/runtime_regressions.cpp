@@ -2502,7 +2502,200 @@ int main(int argc, char** argv) {
                               "verify cgviewer center click"),
               "opaque full-stage backdrop stops click pierce into masked background button");
 
+        // Regression 5: ImportUnlockGallery whitelist field merge preserves
+        // g.system (no ghost save0001..0009 slots), g.config, default_language,
+        // playtime, and existing cleared endings while merging gallery unlocks.
+        Check(p2_lua.DoString(R"(
+            e:tag{'var', name='g.system', data=pluto.persist({}, { saveslot = { lock = {} } })}
+            e:tag{'var', name='g.config', data=pluto.persist({}, { language = 'cn', lang = 3, window = 0 })}
+            gscr = {
+                default_language = 'cn',
+                playtime = 53589,
+                ev = { existing_cg = true },
+                vari = { ed2 = 1 },
+            }
+            e:tag{'var', name='g.script', data=pluto.persist({}, gscr)}
+            raw_ghost_sys = pluto.persist({}, {
+                saveslot = {
+                    count = 2, last = 3, cont = 3,
+                    [2] = { file = 'save0001', title = 'ghost1' },
+                    [3] = { file = 'save0002', title = 'ghost2' },
+                }
+            })
+            raw_unlock_cfg = pluto.persist({}, { language = 'ja', window = 1 })
+            raw_unlock_scr = pluto.persist({}, {
+                default_language = 'ja',
+                playtime = 9999999,
+                clearflag = true,
+                ev = { cg_01 = true, cg_02 = true },
+                evset = { set_01 = true },
+                scene = { scene_01 = true },
+                bgm = { bgm001 = true },
+                movie = { ndou99_1_01 = true },
+                vari = { ed1 = '1', ed2 = 0 },
+                select = { sel_01 = { [1] = true } },
+            })
+            e:tag{'var', name='t.ghost_sys', data=raw_ghost_sys}
+            e:tag{'var', name='t.unlock_cfg', data=raw_unlock_cfg}
+            e:tag{'var', name='t.unlock_scr', data=raw_unlock_scr}
+        )", "prepare whitelist unlock inputs"), "prepare Pluto tables for whitelist unlock test");
+        {
+            std::vector<uint8_t> payload;
+            auto u32 = [&](uint32_t n) {
+                for (int i = 0; i < 4; ++i) {
+                    payload.push_back(static_cast<uint8_t>(n & 255u));
+                    n >>= 8;
+                }
+            };
+            auto str = [&](const std::string &v) {
+                u32(static_cast<uint32_t>(v.size()));
+                payload.insert(payload.end(), v.begin(), v.end());
+            };
+            // Field 1 at offset 0: 0 read-line sets.
+            u32(0);
+            // Field 2: map of g.system, g.config, g.script.
+            const uint32_t f2_off = static_cast<uint32_t>(payload.size());
+            u32(3);
+            str("g.config"); str(p2_lua.GetVariable("t.unlock_cfg"));
+            str("g.script"); str(p2_lua.GetVariable("t.unlock_scr"));
+            str("g.system"); str(p2_lua.GetVariable("t.ghost_sys"));
+            // Directory: 1 object at offset 0 with fields 1 and 2.
+            const uint32_t dir_off = static_cast<uint32_t>(payload.size());
+            u32(1);
+            u32(0);
+            u32(2);
+            u32(1); u32(0);
+            u32(2); u32(f2_off);
+            u32(dir_off);
+
+            std::vector<uint8_t> bowg{'B', 'O', 'W', 'G', 0xeb, 3, 0, 0};
+            for (int i = 0; i < 4; ++i)
+                bowg.push_back(static_cast<uint8_t>((payload.size() >> (8 * i)) & 255u));
+            uLongf zlen = compressBound(static_cast<uLong>(payload.size()));
+            bowg.resize(12 + zlen);
+            Check(compress2(bowg.data() + 12, &zlen, payload.data(),
+                            static_cast<uLong>(payload.size()), 6) == Z_OK,
+                  "compress synthetic Full-CG BOWG");
+            bowg.resize(12 + zlen);
+
+            std::string unlock_err;
+            Check(p2_lua.ImportUnlockGallery(bowg, unlock_err),
+                  ("ImportUnlockGallery succeeds: " + unlock_err).c_str());
+            Check(p2_lua.DoString(R"(
+                local sys_after = pluto.unpersist({}, e:var('g.system'))
+                local cfg_after = pluto.unpersist({}, e:var('g.config'))
+                local scr_after = pluto.unpersist({}, e:var('g.script'))
+                assert(sys_after.saveslot[2] == nil and sys_after.saveslot.count == nil, 'ghost slots leaked into g.system')
+                assert(cfg_after.language == 'cn' and cfg_after.window == 0, 'g.config overwritten')
+                assert(scr_after.default_language == 'cn', 'default_language overwritten')
+                assert(scr_after.playtime == 53589, 'playtime overwritten')
+                assert(scr_after.clearflag == true, 'clearflag not unlocked')
+                assert(scr_after.ev.existing_cg == true and scr_after.ev.cg_01 == true and scr_after.ev.cg_02 == true, 'ev merge failed')
+                assert(scr_after.scene.scene_01 == true and scr_after.bgm.bgm001 == true and scr_after.movie.ndou99_1_01 == true, 'gallery subtables missing')
+                assert(scr_after.vari.ed1 == '1' and scr_after.vari.ed2 == 1, 'vari merge downgraded existing ending')
+                assert(gscr.clearflag == true and gscr.default_language == 'cn', 'live gscr not refreshed')
+            )", "verify whitelist unlock result"),
+                  "whitelist ImportUnlockGallery merges unlocks without ghost slots or language/playtime clobber");
+        }
+
         std::filesystem::remove_all(p2_dir);
+    }
+    // Alpha-masked SetPixels overlays (e.g. Mangekyou 1 title `500.z` sakura.ogv +
+    // sakura_m.ogv drawn above `500.d.*` buttons) must never be treated as opaque
+    // stage backdrops by HoverMove / DispatchClick / BeginDrag, whereas an opaque
+    // full-stage SetPixels backdrop (`600.0`) must still block underlying buttons.
+    {
+        artc::PackManager ov_pm;
+        artc::Ini ov_ini;
+        artc::Compositor ov_comp;
+        ov_comp.Init(1280, 720);
+        artc::LuaEngine ov_lua;
+        Check(ov_lua.Init(&ov_pm, ov_ini, "windows", 1280, 720, &ov_comp),
+              "init LuaEngine for masked SetPixels overlay hit test");
+
+        Check(ov_comp.LoadSolidColor("500.500.a", 0xFF102030u, 1280, 720),
+              "load opaque title background 500.500.a");
+        Check(ov_comp.LoadSolidColor("500.d.2.0", 0xFFFFFFFFu, 175, 96),
+              "load title START button 500.d.2.0");
+        ov_comp.SetProps("500.d.2", {{"left", "920"}, {"top", "350"}});
+
+        std::vector<uint8_t> masked_rgba(1280u * 720u * 4u, 0u);
+        // Scatter a few opaque "petals" while keeping most of the frame transparent.
+        for (int py = 100; py < 120; ++py) {
+            for (int px = 100; px < 120; ++px) {
+                const size_t o = (static_cast<size_t>(py) * 1280u + px) * 4u;
+                masked_rgba[o + 0] = 255;
+                masked_rgba[o + 1] = 200;
+                masked_rgba[o + 2] = 220;
+                masked_rgba[o + 3] = 255;
+            }
+        }
+        Check(ov_comp.SetPixels("500.z", masked_rgba.data(), 1280, 720),
+              "SetPixels alpha-masked 500.z overlay");
+        Check(!ov_comp.IsOpaqueStageBackdrop("500.z"),
+              "alpha-masked 500.z SetPixels overlay is NOT an opaque stage backdrop");
+        Check(ov_comp.IsOpaqueStageBackdrop("500.500.a"),
+              "500.500.a solid background IS an opaque stage backdrop");
+
+        Check(ov_lua.DoString(R"(
+            ov_hovered = 0
+            ov_clicked = 0
+            btn = { name = 'ttl1', ttl1 = { p = { bt_start = { key = 'bt_start', exec = 'start_exec' } } } }
+            function ttl_over(e, p) ov_hovered = ov_hovered + 1; btn.cursor = p.key end
+            function ttl_out(e, p) btn.cursor = nil end
+            function ttl_click(e, p) ov_clicked = ov_clicked + 1 end
+            e:tag{'lyevent', id='500.d.2.0', type='click', mode='init', key='bt_start', over='ttl_over', out='ttl_out', click='ttl_click'}
+            e:tag{'lyevent', id='500.d.2.0', type='rollover', mode='init', key='bt_start', ['function']='ttl_over', over='ttl_over'}
+            e:tag{'lyevent', id='500.d.2.0', type='rollout', mode='init', key='bt_start', ['function']='ttl_out', out='ttl_out'}
+        )", "register title button events under 500.z"),
+              "register 500.d.2.0 lyevents");
+
+        ov_lua.SetMousePoint(1000.0f, 398.0f);
+        ov_lua.ClickAt(1000.0f, 398.0f);
+        ov_lua.RunEnterFrame();
+        ov_lua.EndFrame();
+        Check(ov_lua.DoString("assert(ov_hovered >= 1 and ov_clicked == 1)",
+                              "verify click reached 500.d.2.0 through 500.z"),
+              "HoverMove and DispatchClick pierce transparent 500.z SetPixels overlay to hit 500.d.2.0");
+
+        // Now place a true opaque full-stage SetPixels backdrop (e.g. fullscreen movie `.0`)
+        // at `600.0` above `500.*` and confirm it blocks `500.d.2.0`.
+        const uint8_t opaque_black[4] = {0, 0, 0, 255};
+        Check(ov_comp.SetPixels("600.0", opaque_black, 1, 1),
+              "SetPixels 1x1 opaque black 600.0");
+        ov_comp.SetProps("600.0", {{"w", "1280"}, {"h", "720"}});
+        Check(ov_comp.IsOpaqueStageBackdrop("600.0"),
+              "1x1 stretched opaque SetPixels backdrop IS an opaque stage backdrop");
+        ov_lua.SetMousePoint(100.0f, 100.0f);
+        ov_lua.SetMousePoint(1000.0f, 398.0f);
+        ov_lua.ClickAt(1000.0f, 398.0f);
+        ov_lua.RunEnterFrame();
+        ov_lua.EndFrame();
+        Check(ov_lua.DoString("assert(ov_clicked == 1)",
+                              "verify opaque 600.0 blocked 500.d.2.0"),
+              "opaque SetPixels backdrop 600.0 blocks underlying 500.d.2.0 button");
+
+        // iarsys64.dll GetDllVersion returns non-empty version so Qruppo boot.lua
+        // restores saved conf.winsize / sys.windowsize on relaunch instead of
+        // falling back to legacy ver0.
+        int req_w = 0, req_h = 0;
+        artc::LuaEngine::WindowBridge wb;
+        wb.set_window_size = [&](int w, int h) { req_w = w; req_h = h; return true; };
+        ov_lua.SetWindowBridge(std::move(wb));
+        Check(ov_lua.DoString(R"(
+            e:tag{'callnative', result='t.ver', module='iarsys64.dll', method='GetDllVersion'}
+            assert(e:var('t.ver') ~= '', 'GetDllVersion must be non-empty')
+            e:tag{'callnative', result='t.ok1', module='iarsys64.dll', method='SetWindowSize', param='1920x1080'}
+            assert(e:var('t.ok1') == '1')
+        )", "iarsys64 GetDllVersion + SetWindowSize"),
+              "iarsys64.dll GetDllVersion returns non-empty version and SetWindowSize parses 1920x1080");
+        Check(req_w == 1920 && req_h == 1080, "SetWindowSize forwarded 1920x1080 to WindowBridge");
+        Check(ov_lua.DoString(R"(
+            e:tag{'callnative', result='t.ok2', module='iarsys64.dll', method='SetWindowPosition', param='16,33,1696,954'}
+            assert(e:var('t.ok2') == '1')
+        )", "iarsys64 SetWindowPosition"),
+              "iarsys64.dll SetWindowPosition parses x,y,w,h");
+        Check(req_w == 1696 && req_h == 954, "SetWindowPosition forwarded 1696x954 to WindowBridge");
     }
     Check(e3_private_pass,"Pass private nonloop fades exactly 20 frames once, without finishing globals or loops");
     std::cout << "audio channels and wait regressions passed\n";

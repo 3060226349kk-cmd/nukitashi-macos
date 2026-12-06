@@ -38,6 +38,23 @@ bool InLayerTree(std::string_view root,std::string_view id) {
 bool ValidEmoteRegistration(const Layer& l) {
     return !l.effect.emote_owner.empty() && InLayerTree(l.effect.emote_owner,l.id);
 }
+bool SampleAlphaGridHasTransparency(const uint8_t* alpha, size_t stride,
+                                    int width, int height) {
+    if (!alpha || width <= 0 || height <= 0) return false;
+    const int gx = std::min(width, 8);
+    const int gy = std::min(height, 8);
+    for (int iy = 0; iy < gy; ++iy) {
+        const int y = (gy == 1) ? 0 : (iy * (height - 1)) / (gy - 1);
+        for (int ix = 0; ix < gx; ++ix) {
+            const int x = (gx == 1) ? 0 : (ix * (width - 1)) / (gx - 1);
+            if (alpha[(static_cast<size_t>(y) * width + x) * stride] < 254u)
+                return true;
+        }
+    }
+    if (alpha[(static_cast<size_t>(height / 2) * width + (width / 2)) * stride] < 254u)
+        return true;
+    return false;
+}
 }
 
 bool Compositor::LoadShader(const std::string& id,const std::string& file) {
@@ -1205,21 +1222,15 @@ bool Compositor::IsOpaqueStageBackdrop(const std::string &id) const {
     if (!l.texture || !l.glyphs.empty() || !l.text.empty()) return false;
     if (l.effect.blend != "normal" || !l.effect.mask.empty() || l.effect.stage_mask != 0) return false;
     if (l.has_solid_color && ((l.solid_color >> 24) & 0xFFu) < 254u) return false;
+    if (l.pixels_transparent) return false;
     if (!l.alpha_mask.empty()) {
-        // Quick 5-point alpha sample (corners + center) so transparent PNG frames
+        // Sample an 8x8 grid + center so transparent PNG frames or cut-out masks
         // are never mistaken for opaque backdrops.
-        const int w = l.tex_w, h = l.tex_h;
-        if (w <= 0 || h <= 0) return false;
-        const size_t pts[5] = {
-            0u,
-            static_cast<size_t>(w - 1),
-            static_cast<size_t>(h - 1) * w,
-            static_cast<size_t>(h - 1) * w + (w - 1),
-            static_cast<size_t>(h / 2) * w + (w / 2)
-        };
-        for (size_t idx : pts) {
-            if (idx >= l.alpha_mask.size() || l.alpha_mask[idx] < 254u) return false;
-        }
+        if (l.tex_w <= 0 || l.tex_h <= 0 ||
+            l.alpha_mask.size() < static_cast<size_t>(l.tex_w) * l.tex_h)
+            return false;
+        if (SampleAlphaGridHasTransparency(l.alpha_mask.data(), 1, l.tex_w, l.tex_h))
+            return false;
     }
     const TransformCache transforms(*this);
     float ex = 0, ey = 0, ew = 0, eh = 0, ea = 0;
@@ -1627,6 +1638,7 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
             if (l.texture) glDeleteTextures(1, &l.texture);
             l.texture = tex;
             l.tex_w = w; l.tex_h = h;
+            l.pixels_transparent = false;
             l.alpha_mask = std::move(alpha_mask);
             l.content_x = l.content_y = 0;
             l.glyphs.clear(); l.text.clear();
@@ -1674,6 +1686,7 @@ bool Compositor::LoadSolidColor(const std::string &id, uint32_t argb, int width,
             if (l.texture) glDeleteTextures(1, &l.texture);
             l.texture = tex;
             l.tex_w = width; l.tex_h = height;
+            l.pixels_transparent = false;
             l.alpha_mask.clear();
             l.content_x = l.content_y = 0;
             l.glyphs.clear(); l.text.clear();
@@ -1772,6 +1785,7 @@ bool Compositor::SetPixels(const std::string& id, const uint8_t* rgba, int width
             l.texture=CreateTexture(rgba,width,height);
         }
         l.tex_w=width; l.tex_h=height;
+        l.pixels_transparent = SampleAlphaGridHasTransparency(rgba + 3, 4, width, height);
         l.alpha_mask.clear();
         l.source_file.clear();
         l.has_solid_color=false; l.solid_color=0; l.solid_w=l.solid_h=0;
@@ -1798,6 +1812,7 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
             l.text_content_w = l.text_content_h = 0;
             if (l.texture) glDeleteTextures(1, &l.texture);
             l.texture = 0;
+            l.pixels_transparent = false;
             l.alpha_mask.clear();
             l.source_file.clear();
             l.has_solid_color = false; l.solid_color = 0; l.solid_w = l.solid_h = 0;
@@ -2049,7 +2064,7 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
         // mark with the preceding text. Ruby remains one indivisible unit.
         while(prohibit && end<units.size() && cps[units[end].first]!='\n' &&
               (IsProhibitFoot(cps[units[end-1].last-1]) ||
-               IsWordpart(cps[units[end-1].last-1]) && IsWordpart(cps[units[end].first]) ||
+               (IsWordpart(cps[units[end-1].last-1]) && IsWordpart(cps[units[end].first])) ||
                (IsProhibitHead(cps[units[end].first]) && !(hung && HangPunctuation(cps[units[end].first]))))) {
             width+=units[end].width;++end;
         }
@@ -2148,6 +2163,8 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
             const int eff_shadow = std::clamp((sp && sp->shadow >= 0) ? sp->shadow : shadow, 0, 8);
             const uint32_t eff_color = (sp && sp->has_color) ? sp->color : color;
             const GlyphAtlas::Entry *cell = nullptr;
+            float glyph_ss = 1.0f;
+            int used_outline = eff_outline;
             if (k < base_count && rft_glyphs[k].face_id != 0) {
                 const auto &rg = rft_glyphs[k];
                 const int yoff = -static_cast<int>(std::lround(sascent)) +
@@ -2157,12 +2174,26 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
                      outline_color, rg.face_id, eff_shadow, shadow_color},
                     rg.pixels.data(), rg.w, rg.h, 0, yoff, rg.is_rgba);
             } else {
+                const float eff_px = k < base_count
+                    ? ((sp && sp->size > 0) ? std::clamp(sp->size, 1.0f, 256.0f) : size)
+                    : ruby_size;
                 const float gs = k < base_count
                                      ? ((sp && sp->size > 0) ? height_scale(std::clamp(sp->size, 1.0f, 256.0f)) : scale)
                                      : ruby_scale;
+                glyph_ss = GlyphSupersampleScale();
+                if (glyph_ss > 1.0f && eff_px * glyph_ss > 480.0f) {
+                    glyph_ss = std::max(1.0f, 480.0f / std::max(1.0f, eff_px));
+                }
+                const int r_outline = (glyph_ss > 1.0f)
+                    ? std::clamp(static_cast<int>(std::lround(eff_outline * glyph_ss)), 0, 16)
+                    : eff_outline;
+                const int r_shadow = (glyph_ss > 1.0f)
+                    ? std::clamp(static_cast<int>(std::lround(eff_shadow * glyph_ss)), 0, 16)
+                    : eff_shadow;
+                used_outline = r_outline;
                 cell = glyph_atlas_.Lookup(
-                    info, {glyphs[k], gs, eff_outline, eff_color, outline_color,
-                           font_face_id_, eff_shadow, shadow_color});
+                    info, {glyphs[k], gs * glyph_ss, r_outline, eff_color, outline_color,
+                           font_face_id_, r_shadow, shadow_color});
             }
             if (!cell) return false; // degenerate cell (legacy failure)
             if (glyph_atlas_.WasReset()) { evicted = true; break; }
@@ -2172,9 +2203,11 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
             g.order=k;
             for(const auto& r:ruby_groups) if(k>=r.glyph_first && k<r.glyph_last) g.order=r.first;
             const float glyph_baseline=k<base_count ? baseline : outline+number("spacetop",0)+ascent*ruby_scale;
-            g.x=lx[k]+cell->xoff+shift;
-            g.y=glyph_baseline+ly[k]*line_h+cell->yoff-eff_outline;
-            g.w=cell->w; g.h=cell->h;
+            const float inv_ss = 1.0f / glyph_ss;
+            g.x=lx[k]+static_cast<float>(cell->xoff)*inv_ss+shift;
+            g.y=glyph_baseline+ly[k]*line_h+static_cast<float>(cell->yoff)*inv_ss-static_cast<float>(used_outline)*inv_ss;
+            g.w=static_cast<float>(cell->w)*inv_ss;
+            g.h=static_cast<float>(cell->h)*inv_ss;
             g.u0=cell->u0; g.v0=cell->v0; g.u1=cell->u1; g.v1=cell->v1;
             positioned.push_back(g);
             cells.push_back(cell);
@@ -2203,6 +2236,7 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
         if (l.id == id) {
             if (l.texture) glDeleteTextures(1, &l.texture);
             l.texture = 0;
+            l.pixels_transparent = false;
             l.alpha_mask.clear();
             l.source_file.clear();
             l.has_solid_color = false; l.solid_color = 0; l.solid_w = l.solid_h = 0;
@@ -2692,8 +2726,10 @@ void Compositor::SetRenderResolution(int width, int height) {
     const int nw = (width > 0 && height > 0) ? width : 0;
     const int nh = (width > 0 && height > 0) ? height : 0;
     if (nw == render_w_ && nh == render_h_) return;
+    const float prev_ss = GlyphSupersampleScale();
     render_w_ = nw;
     render_h_ = nh;
+    const float next_ss = GlyphSupersampleScale();
     ++revision_;
     if (!gl_ready_) return;
     if (scene_fbo_) { glDeleteFramebuffers(1, &scene_fbo_); scene_fbo_ = 0; }
@@ -2702,6 +2738,34 @@ void Compositor::SetRenderResolution(int width, int height) {
     trans_have_frame_ = false;
     ReleaseStageMaskGl();
     shaders_.ReleaseGl();
+    if (std::fabs(next_ss - prev_ss) > 0.01f) {
+        struct SavedText {
+            std::string id, text, font;
+            float size, wrap;
+            uint32_t color;
+            std::map<std::string, std::string> style;
+            std::vector<TextRuby> ruby;
+            std::vector<TextSpan> spans;
+        };
+        std::vector<SavedText> active_texts;
+        for (const auto &l : layers_) {
+            if (!l.text.empty() && !l.glyphs.empty()) {
+                active_texts.push_back({l.id, l.text, l.text_font, l.text_size,
+                                        l.text_wrap_width, l.text_color, l.text_style,
+                                        l.text_ruby, l.text_spans});
+            }
+        }
+        DropGlyphGl();
+        glyph_atlas_.Invalidate();
+        if (!active_texts.empty()) {
+            const std::string prev_font = font_path_;
+            for (const auto &t : active_texts) {
+                if (!t.font.empty() && t.font != font_path_) (void)LoadFont(t.font);
+                (void)SetText(t.id, t.text, t.size, t.color, t.wrap, t.style, t.ruby, t.spans);
+            }
+            if (!prev_font.empty() && prev_font != font_path_) (void)LoadFont(prev_font);
+        }
+    }
 }
 
 void Compositor::ReleaseStageMaskGl() {
@@ -2891,6 +2955,8 @@ bool Compositor::SetPixels(const std::string& id, const uint8_t* rgba, int width
         if(!l.texture || l.w==l.tex_w) l.w=width;
         if(!l.texture || l.h==l.tex_h) l.h=height;
         l.texture=kHostTexture; l.tex_w=width; l.tex_h=height;
+        l.pixels_transparent = SampleAlphaGridHasTransparency(rgba + 3, 4, width, height);
+        l.alpha_mask.clear();
         l.source_file.clear();
         l.has_solid_color=false; l.solid_color=0; l.solid_w=l.solid_h=0;
         l.mesh.clear();
@@ -2945,6 +3011,7 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
             l.mesh.clear();
             l.texture = kHostTexture;
             l.tex_w = w; l.tex_h = h;
+            l.pixels_transparent = false;
             l.alpha_mask = std::move(alpha_mask);
             l.content_x = l.content_y = 0;
             l.w = (float)w; l.h = (float)h;
@@ -2971,6 +3038,7 @@ bool Compositor::LoadSolidColor(const std::string &id, uint32_t argb, int width,
         if (l.id == id) {
             l.texture = kHostTexture;
             l.tex_w = width; l.tex_h = height;
+            l.pixels_transparent = false;
             l.alpha_mask.clear();
             l.content_x = l.content_y = 0;
             l.glyphs.clear(); l.text.clear();
@@ -3125,6 +3193,8 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
     for (auto &l : layers_) {
         if (l.id == id) {
             l.texture = kHostTexture;
+            l.pixels_transparent = false;
+            l.alpha_mask.clear();
             l.source_file.clear();
             l.has_solid_color = false; l.solid_color = 0; l.solid_w = l.solid_h = 0;
             l.mesh.clear();

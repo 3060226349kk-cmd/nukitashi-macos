@@ -17,7 +17,14 @@ done
 [[ -f "$ENG/CMakeLists.txt" ]] || "$PROJ/scripts/sync_engine.sh"
 [[ -f "$PROJ/stage/angle/lib/libGLESv2.dylib" && -f "$PROJ/stage/angle/lib/libEGL.dylib" ]] || "$PROJ/scripts/stage_angle.sh"
 [[ -r "$GAME_DIR/$PACK_NAME" ]] || { echo "ERROR: $GAME_DIR/$PACK_NAME not readable" >&2; exit 1; }
-BAD="$(find "$GAME_DIR" ! -perm -u+r 2>/dev/null | head -5 || true)"
+PROJ_REAL="$(cd "$PROJ" && pwd -P)"
+GAME_ROOT="${GAME_DIR%/}"
+[[ -n "$GAME_ROOT" ]] || GAME_ROOT="/"
+PRUNE_ALT="$GAME_ROOT/$(basename "$PROJ")"
+if [[ ! -d "$PRUNE_ALT" || "$(cd "$PRUNE_ALT" 2>/dev/null && pwd -P)" != "$PROJ_REAL" ]]; then
+  PRUNE_ALT="$PROJ"
+fi
+BAD="$(find "$GAME_ROOT" \( -path "$PROJ" -o -path "$PRUNE_ALT" \) -prune -o ! -perm -u+r -print 2>/dev/null | head -5 || true)"
 if [[ -n "$BAD" ]]; then
   echo "ERROR: unreadable files in game dir; fix with: sudo chmod -R u+r \"$GAME_DIR\"" >&2
   echo "$BAD" >&2

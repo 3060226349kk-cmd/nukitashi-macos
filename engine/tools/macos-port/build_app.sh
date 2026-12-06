@@ -98,6 +98,35 @@ else
   python3 "$PROJ/scripts/extract_exe_icon.py" "" "$BUNDLE/Contents/Resources/AppIcon.icns"
 fi
 
+if [[ -f "$PROJ/resources/full_cg_unlock.zip" ]]; then
+  echo "[Stage 4] Validating and bundling resources/full_cg_unlock.zip (whitelist: saveg.dat only)..."
+  UNZIP_LIST="$(unzip -Z1 "$PROJ/resources/full_cg_unlock.zip")"
+  if [[ "$UNZIP_LIST" != "saveg.dat" ]]; then
+    echo "ERROR: $PROJ/resources/full_cg_unlock.zip must contain ONLY 'saveg.dat', got:" >&2
+    printf '%s\n' "$UNZIP_LIST" >&2
+    exit 1
+  fi
+  python3 - "$PROJ/resources/full_cg_unlock.zip" <<'PY'
+import sys, zipfile
+
+zpath = sys.argv[1]
+with zipfile.ZipFile(zpath, "r") as zf:
+    names = zf.namelist()
+    if names != ["saveg.dat"]:
+        print(f"ERROR: {zpath} namelist must be ['saveg.dat'], got {names!r}", file=sys.stderr)
+        sys.exit(1)
+    bad = zf.testzip()
+    if bad is not None:
+        print(f"ERROR: corrupted zip entry in {zpath}: {bad}", file=sys.stderr)
+        sys.exit(1)
+    raw = zf.read("saveg.dat")
+    if len(raw) < 16 or raw[:4] != b"BOWG":
+        print(f"ERROR: saveg.dat in {zpath} is not a valid BOWG global bank (len={len(raw)})", file=sys.stderr)
+        sys.exit(1)
+PY
+  cp -f "$PROJ/resources/full_cg_unlock.zip" "$BUNDLE/Contents/Resources/full_cg_unlock.zip"
+fi
+
 cp -f "$ANGLE_DIR/lib/libEGL.dylib" "$ANGLE_DIR/lib/libGLESv2.dylib" "$BUNDLE/Contents/Frameworks/"
 chmod 755 "$BUNDLE/Contents/Frameworks/"*.dylib
 install_name_tool -id "@rpath/libEGL.dylib"    "$BUNDLE/Contents/Frameworks/libEGL.dylib"

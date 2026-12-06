@@ -1967,7 +1967,12 @@ void LuaEngine::HoverMove(float x, float y) {
 // key-1 down over a draggable layer: record the grab and fire dragin.
 void LuaEngine::BeginDrag(float x, float y) {
     if (drag_id_.empty() && compositor_) {
-        const std::string id = compositor_->HitLayer(x, y);
+        std::string id;
+        for (const std::string &cand : compositor_->HitLayers(x, y)) {
+            const auto ci = compositor_->GetLayerInfo(cand);
+            if (ci.found && ci.draggable) { id = cand; break; }
+            if (compositor_->IsOpaqueStageBackdrop(cand)) break;
+        }
         const auto info = compositor_->GetLayerInfo(id);
         if (info.found && info.draggable) {
             std::vector<std::pair<std::string, std::string>> attrs;
@@ -2392,6 +2397,7 @@ bool LuaEngine::SaveSystemData() {
 void LuaEngine::LoadSystemData() {
     VariableBank next;std::vector<uint8_t> bytes;const auto path=SavePath(save_dir_,"system.dat");
     std::string error,source=path;
+    bool imported_native=false;
     if(ReadSaveFile(path,bytes)) {
         if(!DecodeVariableBank(bytes,false,next)) {
             // An original-engine BOWX system bank: import its variable map so
@@ -2419,6 +2425,7 @@ void LuaEngine::LoadSystemData() {
                     Log(kLogInfo,"save: merged sibling BOWG globals "+bowg_path);
                 }
             }
+            imported_native=true;
             Log(kLogInfo,"save: imported native BOWX system bank "+path);
         }
     } else {
@@ -2431,6 +2438,7 @@ void LuaEngine::LoadSystemData() {
         NativeGlobals globals;
         if(!DecodeNativeGlobals(bytes,globals,error)) {Log(kLogError,"save: invalid native globals: "+error);return;}
         next=std::move(globals.variables);
+        imported_native=true;
         // Read-line sets are decoded but not applied until native read/skip
         // tracking is implemented. The original BOWG remains untouched.
     }
@@ -2439,12 +2447,17 @@ void LuaEngine::LoadSystemData() {
         else ++it;
     }
     if(!ValidateBankGraphs(L_,next,error)) {Log(kLogError,"save: invalid global graph: "+error);return;}
+    const bool bridged_autosave=imported_native && RegisterOrphanNativeAutosave(L_,next,save_dir_);
     const bool repaired=RepairCompatibilitySaveDates(L_,next,save_dir_);
     for(auto& kv:next)vars_[kv.first]=std::move(kv.second);
     if (sysvals_.count("llp64") && vars_.count("g.win32x64")) {
         vars_["g.win32x64"] = "win64_" + sysvals_["llp64"];
     }
-    if(repaired) {Log(kLogInfo,"save: recovered empty compatibility-slot dates from file times");SaveSystemData();}
+    if(bridged_autosave) Log(kLogInfo,"save: indexed native BOWS autosave.dat into saveslot");
+    if(repaired || bridged_autosave) {
+        if(repaired) Log(kLogInfo,"save: recovered empty compatibility-slot dates from file times");
+        SaveSystemData();
+    }
     Log(kLogInfo,"save: restored variables from "+source);
 }
 
@@ -2462,7 +2475,81 @@ bool LuaEngine::ImportUnlockGallery(const std::vector<uint8_t>& bowg_bytes, std:
 
     const bool had_prev = vars_.count("g.script") > 0;
     const std::string prev_script = had_prev ? vars_["g.script"] : std::string();
-    vars_["g.script"] = it->second;
+    bool merged_existing = false;
+    if (L_ && had_prev && !prev_script.empty()) {
+        static const char *kWhitelistMergeLua = R"LUA(
+local prev_raw, unlock_raw = ...
+if type(pluto) ~= "table" or type(pluto.unpersist) ~= "function" or type(pluto.persist) ~= "function" then
+    return nil
+end
+local ok_b, base = pcall(pluto.unpersist, {}, prev_raw)
+local ok_u, unlock = pcall(pluto.unpersist, {}, unlock_raw)
+if not ok_b or type(base) ~= "table" or not ok_u or type(unlock) ~= "table" then
+    return nil
+end
+local function merge_tbl(dst, src)
+    for k, v in pairs(src) do
+        if type(v) == "table" then
+            if type(dst[k]) ~= "table" then dst[k] = {} end
+            merge_tbl(dst[k], v)
+        elseif dst[k] == nil or (v ~= false and v ~= 0 and v ~= "0") then
+            dst[k] = v
+        end
+    end
+end
+local whitelist = {
+    "ev", "evset", "bg", "bgm", "scene", "movie",
+    "vari", "aread", "select", "clearflag", "allclear", "logo"
+}
+for _, key in ipairs(whitelist) do
+    local uv = unlock[key]
+    if uv ~= nil then
+        if type(uv) == "table" then
+            if type(base[key]) ~= "table" then base[key] = {} end
+            merge_tbl(base[key], uv)
+        elseif base[key] == nil or (uv ~= false and uv ~= 0 and uv ~= "0") then
+            base[key] = uv
+        end
+    end
+end
+if base.default_language == nil and unlock.default_language ~= nil then
+    base.default_language = unlock.default_language
+end
+if base.playtime == nil and unlock.playtime ~= nil then
+    base.playtime = unlock.playtime
+end
+if type(gscr) == "table" then gscr = base end
+local ok_p, merged = pcall(pluto.persist, {}, base)
+if ok_p and type(merged) == "string" and #merged > 0 then
+    return merged
+end
+return nil
+)LUA";
+        const int top = lua_gettop(L_);
+        if (luaL_loadstring(L_, kWhitelistMergeLua) == 0) {
+            lua_pushlstring(L_, prev_script.data(), prev_script.size());
+            lua_pushlstring(L_, it->second.data(), it->second.size());
+            if (lua_pcall(L_, 2, 1, 0) == 0 && lua_isstring(L_, -1)) {
+                size_t sz = 0;
+                const char *ptr = lua_tolstring(L_, -1, &sz);
+                if (ptr && sz > 0) {
+                    vars_["g.script"].assign(ptr, sz);
+                    merged_existing = true;
+                }
+            }
+        }
+        lua_settop(L_, top);
+    }
+    if (!merged_existing) {
+        vars_["g.script"] = it->second;
+        if (L_) {
+            (void)DoString(
+                "if type(gscr)=='table' and type(pluto)=='table' and type(pluto.unpersist)=='function' then "
+                "local ok, u = pcall(pluto.unpersist, {}, e:var('g.script')); "
+                "if ok and type(u)=='table' then gscr = u end end",
+                "unlock-refresh-gscr");
+        }
+    }
 
     // Supplement post-patch append unlocks when present in VFS (e.g. Hentai Prison
     // v1.0.2 Himeru Route 6 `HENPRI.pfs.060` + `ev_gra_10_01` missing from v1.0.0

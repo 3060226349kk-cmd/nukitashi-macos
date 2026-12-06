@@ -124,7 +124,8 @@ void IetRunner::ExecBracket(const std::string &inner) {
     if (tag == "calllua") {
         for (const auto &kv : attrs) {
             if (kv.first == "function") {
-                Log(kLogInfo, "iet calllua: " + kv.second);
+                const std::string fn = lua_->ResolveValue(kv.second);
+                Log(kLogInfo, "iet calllua: " + fn);
                 // Framework convention fn(e, attrs): pass the attribute
                 // table (with $vars resolved) as param 2 — same as the
                 // AsbRunner calllua path and TagCallLua.
@@ -132,8 +133,8 @@ void IetRunner::ExecBracket(const std::string &inner) {
                 params.reserve(attrs.size());
                 for (const auto &attr : attrs)
                     params.emplace_back(attr.first, lua_->ResolveValue(attr.second));
-                if (!lua_->CallEvent(kv.second, params, false))
-                    Log(kLogError, "iet calllua failed: " + kv.second);
+                if (!lua_->CallEvent(fn, params, false))
+                    Log(kLogError, "iet calllua failed: " + fn);
                 return;
             }
         }

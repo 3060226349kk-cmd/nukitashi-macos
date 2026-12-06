@@ -153,7 +153,7 @@ bool LuaEngine::TagVarRaw(lua_State *L) {
                     }
                 }
             }
-            if (!exists && packs_) exists = packs_->Exists(file);
+            if (!exists && packs_) exists = packs_->Exists(ResolvePackPath(file));
             const std::string save = field("save");
             if (!exists && !save.empty() && save != "0") {
                 const auto path = SavePath(save_dir_, file);

@@ -55,7 +55,9 @@ bool LuaEngine::TagVideo(const std::string &tag, TagAttrs &m) {
     else if (m.count("volume") && !m["volume"].empty()) tag_vol = std::atoi(m["volume"].c_str());
     else if (m.count("vol") && !m["vol"].empty()) tag_vol = std::atoi(m["vol"].c_str());
     const int gain = std::clamp((sys_vol * std::clamp(tag_vol, 0, 1000)) / 1000, 0, 1000);
-    if(!player->Start(bytes,id,m["loop"]=="1",fullscreen,gain,NowMs(),std::move(mask_bytes))) {
+    const std::string &loop_attr = m["loop"];
+    const bool loop = loop_attr == "1" || loop_attr == "-1" || std::atoi(loop_attr.c_str()) != 0;
+    if(!player->Start(bytes,id,loop,fullscreen,gain,NowMs(),std::move(mask_bytes))) {
         Log(kLogError,"video: decoder failed: "+file); return true;
     }
     videos_[id]=std::move(player);
@@ -88,7 +90,8 @@ bool LuaEngine::TagWait(const std::string &tag, TagAttrs &m) {
     const bool has_explicit_wait =
         (m.count("time") && std::atoi(m["time"].c_str()) > 0) ||
         (m.count("0") && std::atoi(m["0"].c_str()) > 0) ||
-        (m.count("se") && !m["se"].empty());
+        (m.count("se") && !m["se"].empty()) ||
+        (m.count("video") && !m["video"].empty());
     if (after_trans && !has_explicit_wait) {
         // A wait that follows [trans] is the kernel's wt: it holds the
         // script for the TRANSITION's remaining time, not for every
@@ -122,6 +125,24 @@ bool LuaEngine::TagWait(const std::string &tag, TagAttrs &m) {
             if (time > 0) SetTimedWait(time, wait_accept_input_);
         } else if (time > 0) {
             SetTimedWait(time);
+        }
+        return true;
+    }
+    const std::string vid = m["video"];
+    if (!vid.empty()) {
+        if (videos_.count(vid)) {
+            video_wait_ = vid;
+            int skip = (in == "1" || in == "2") ? std::atoi(in.c_str()) : 0;
+            if (skip == 2) {
+                const auto r1 = key_roles_.find(1);
+                if (r1 != key_roles_.end() && r1->second.empty()) skip = 1;
+            }
+            video_skip_ = skip;
+            SetWaiting(true);
+            wait_accept_input_ = (skip > 0);
+            if (time > 0) SetTimedWait(time, wait_accept_input_);
+        } else if (time > 0) {
+            SetTimedWait(time, in == "1" || in == "2");
         }
         return true;
     }
@@ -320,6 +341,10 @@ bool LuaEngine::TagCallNative(const std::string &tag, TagAttrs &m) {
                 ? window_bridge_.set_window_size(w, h)
                 : false;
             if (!result.empty()) vars_[result] = ok ? "1" : "0";
+            return true;
+        }
+        if (method == "getdllversion") {
+            if (!result.empty()) vars_[result] = "1.0";
             return true;
         }
         if (method == "getdesktopsize") {

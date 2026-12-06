@@ -98,7 +98,15 @@ if [[ "${SKIP_TESTS:-0}" != 1 ]]; then
 
   # Mutation: a symlink farm missing one pack volume must make the audit FAIL cleanly (1 <= rc < 128, never crash).
   MUT="$(mktemp -d)"
-  for f in "$GAME_DIR"/*; do ln -s "$f" "$MUT/$(basename "$f")"; done
+  PROJ_REAL="$(cd "$PROJ" && pwd -P)"
+  PROJ_BASE="$(basename "$PROJ")"
+  for f in "$GAME_DIR"/*; do
+    [[ -e "$f" || -L "$f" ]] || continue
+    if [[ "$(basename "$f")" == "$PROJ_BASE" && -d "$f" && "$(cd "$f" 2>/dev/null && pwd -P)" == "$PROJ_REAL" ]]; then
+      continue
+    fi
+    ln -s "$f" "$MUT/$(basename "$f")"
+  done
   VICTIM="$(ls "$MUT" | grep -E "^${PACK_NAME//./\\.}\.[0-9]{3}$" | head -1 || true)"
   [[ -n "$VICTIM" ]] || VICTIM="$PACK_NAME"
   rm -f "$MUT/$VICTIM"

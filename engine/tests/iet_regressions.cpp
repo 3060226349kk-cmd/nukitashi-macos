@@ -139,6 +139,28 @@ const char *kPositionalScript =
     "[ietPositional 0 37 \"part one\" file=\"demo\" -2 \"\" \"a=b,c\"]\n"
     "[stop]\n";
 
+const char *kDynamicCallLuaScript =
+    "[lua]\n"
+    "function dynamic_cb(e, p)\n"
+    "  assert(p['function'] == 'dynamic_cb')\n"
+    "  assert(p.arg == 'ok')\n"
+    "  e:tag{'ietDynamicCallLuaHit'}\n"
+    "end\n"
+    "[/lua]\n"
+    "[var name=\"t.lua\" data=\"dynamic_cb\"]\n"
+    "[var name=\"t.arg\" data=\"ok\"]\n"
+    "[calllua function=\"$t.lua\" arg=\"$t.arg\"]\n"
+    "[stop]\n";
+
+const char *kDynamicJumpScript =
+    "*entry\n"
+    "[var name=\"t.lbl\" data=\"landed\"]\n"
+    "[jump label=\"$t.lbl\"]\n"
+    "[ietSkipped]\n"
+    "*landed\n"
+    "[ietJumpLanded]\n"
+    "[stop]\n";
+
 std::vector<std::string> OnlyIetSteps(const std::vector<std::string> &steps) {
     std::vector<std::string> out;
     for (const auto &s : steps)
@@ -161,6 +183,8 @@ int main() {
             {"linear.iet", kLinearScript},
             {"comments.iet", kCommentScript},
             {"positional.iet", kPositionalScript},
+            {"dynamic_calllua.iet", kDynamicCallLuaScript},
+            {"dynamic_jump.iet", kDynamicJumpScript},
         });
         std::ofstream out(pack_path, std::ios::binary | std::ios::trunc);
         out.write(reinterpret_cast<const char *>(bytes.data()), (std::streamsize)bytes.size());
@@ -325,6 +349,48 @@ int main() {
                   std::vector<std::string>{"ietParamsVerified", "ietPositional"},
               linear ? "linear path preserves positional parameters" :
                        "asb path preserves positional parameters");
+    }
+
+    // ---- 7) [calllua function="$t.lua"] and [jump label="$t.lbl"] resolve $vars ----
+    for (bool linear : {true, false}) {
+        Trace trace;
+        artc::SetLogSink([&trace](int, const std::string &m) { trace.lines.push_back(m); });
+        artc::LuaEngine lua;
+        Check(lua.Init(&packs, ini, "android", 1280, 720), "lua init (dynamic calllua)");
+        if (linear) {
+            artc::IetRunner iet(&packs, &lua);
+            Check(iet.Run("dynamic_calllua.iet"), "linear dynamic calllua fixture");
+        } else {
+            artc::AsbRunner runner;
+            runner.SetPackSource(&packs);
+            runner.SetLuaEngine(&lua);
+            Check(runner.Jump("dynamic_calllua.iet", ""), "load dynamic calllua fixture");
+            for (int i = 0; i < 200 && runner.Loaded() && !runner.Halted(); ++i)
+                runner.ExecuteLine(lua);
+        }
+        artc::SetLogSink(nullptr);
+        Check(OnlyIetSteps(trace.steps()) == std::vector<std::string>{"ietDynamicCallLuaHit"},
+              linear ? "linear [calllua function=$t.lua] resolves variable"
+                     : "asb [calllua function=$t.lua] resolves variable");
+        for (const auto &line : trace.lines) {
+            Check(line.find("global not found") == std::string::npos,
+                  "dynamic calllua logs zero global-not-found errors");
+        }
+    }
+    {
+        Trace trace;
+        artc::SetLogSink([&trace](int, const std::string &m) { trace.lines.push_back(m); });
+        artc::LuaEngine lua;
+        Check(lua.Init(&packs, ini, "android", 1280, 720), "lua init (dynamic jump)");
+        artc::AsbRunner runner;
+        runner.SetPackSource(&packs);
+        runner.SetLuaEngine(&lua);
+        Check(runner.Jump("dynamic_jump.iet", "entry"), "load dynamic jump fixture");
+        for (int i = 0; i < 200 && runner.Loaded() && !runner.Halted(); ++i)
+            runner.ExecuteLine(lua);
+        artc::SetLogSink(nullptr);
+        Check(OnlyIetSteps(trace.steps()) == std::vector<std::string>{"ietJumpLanded"},
+              "asb [jump label=$t.lbl] resolves variable");
     }
 
     fs::remove_all(dir);

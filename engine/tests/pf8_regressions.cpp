@@ -230,6 +230,37 @@ void TestDescriptorProvider() {
 #endif
 }
 
+void TestLoosePathExcludesMacosPort() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "artc_nested_port_test";
+    fs::remove_all(dir);
+    fs::create_directories(dir / "movie");
+    fs::create_directories(dir / "macos-port" / "state");
+    {
+        const auto pack_bytes = BuildPack('8', {{"pack.txt", {'K'}}});
+        std::ofstream pf(dir / "root.pfs", std::ios::binary | std::ios::trunc);
+        pf.write(reinterpret_cast<const char *>(pack_bytes.data()),
+                 static_cast<std::streamsize>(pack_bytes.size()));
+        std::ofstream mf(dir / "movie" / "logo.dat", std::ios::binary | std::ios::trunc);
+        mf.write("MP4", 3);
+        std::ofstream nf(dir / "macos-port" / "state" / "probe.txt", std::ios::binary | std::ios::trunc);
+        nf.write("INTERNAL", 8);
+    }
+    artc::PackManager packs;
+    Check(packs.OpenChain((dir / "root.pfs").string(), {}), "open pack with nested macos-port");
+    std::vector<uint8_t> out;
+    Check(packs.Exists("movie/logo.dat") && packs.Read("movie/logo.dat", out) &&
+              out == std::vector<uint8_t>({'M', 'P', '4'}),
+          "loose movie/logo.dat readable");
+    Check(!packs.Exists("macos-port/state/probe.txt") &&
+              !packs.Read("macos-port/state/probe.txt", out),
+          "nested macos-port excluded from LoosePath");
+    Check(!packs.Exists("MACOS-PORT\\state\\probe.txt") &&
+              !packs.Read("MACOS-PORT\\state\\probe.txt", out),
+          "nested MACOS-PORT case/backslash excluded from LoosePath");
+    fs::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
@@ -239,6 +270,7 @@ int main() {
     TestDecodeToUtf8();
     TestPackChainGap();
     TestDescriptorProvider();
+    TestLoosePathExcludesMacosPort();
     if (g_failures == 0) std::cout << "pf8_regressions: ok\n";
     return g_failures == 0 ? 0 : 1;
 }

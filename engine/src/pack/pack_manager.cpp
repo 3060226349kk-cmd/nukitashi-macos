@@ -16,17 +16,18 @@ namespace {
 
 namespace fs = std::filesystem;
 
+std::string LowerAscii(std::string s) {
+    for (char &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
 fs::path LoosePath(const std::string& base, std::string name) {
     std::replace(name.begin(),name.end(),'\\','/');
     const auto relative=fs::path(name).lexically_normal();
     if(base.empty() || relative.empty() || relative.is_absolute()) return {};
+    if(LowerAscii(relative.begin()->string())=="macos-port") return {};
     for(const auto& part:relative) if(part=="..") return {};
     return fs::path(base).parent_path()/relative;
-}
-
-std::string LowerAscii(std::string s) {
-    for (char &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
 }
 
 bool EndsWithNoCase(const std::string &s, const std::string &suffix) {
